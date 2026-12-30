@@ -1,0 +1,28 @@
+{
+  "categories": [
+    {
+      "id": "burgers",
+      "name": "🍔 Burgers",
+      "dishes": [
+        {"id": "cheeseburger", "name": "Cheeseburger", "price": 32000},
+        {"id": "chicken_burger", "name": "Chicken Burger", "price": 30000}
+      ]
+    },
+    {
+      "id": "pizza",
+      "name": "🍕 Pizza",
+      "dishes": [
+        {"id": "margherita", "name": "Margherita", "price": 55000},
+        {"id": "pepperoni", "name": "Pepperoni", "price": 65000}
+      ]
+    },
+    {
+      "id": "drinks",
+      "name": "🥤 Drinks",
+      "dishes": [
+        {"id": "cola", "name": "Cola", "price": 8000},
+        {"id": "lemonade", "name": "Lemonade", "price": 12000}
+      ]
+    }
+  ]
+}

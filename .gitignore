@@ -6,6 +6,7 @@
 *.db-journal
 
 # Files created on your computer
+tools/
 .venv/
 __pycache__/
 .pytest_cache/

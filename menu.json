@@ -3,25 +3,34 @@
     {
       "id": "burgers",
       "name": "🍔 Burgers",
+      "image": "hamburger",
       "dishes": [
-        {"id": "cheeseburger", "name": "Cheeseburger", "price": 32000},
-        {"id": "chicken_burger", "name": "Chicken Burger", "price": 30000}
+        {"id": "cheeseburger", "name": "Cheeseburger", "price": 32000,
+         "description": "Beef patty, melted cheddar and pickles", "image": "hamburger", "accent": "cheese"},
+        {"id": "chicken_burger", "name": "Chicken Burger", "price": 30000,
+         "description": "Crispy chicken, lettuce and mayo", "image": "hamburger", "accent": "poultry_leg"}
       ]
     },
     {
       "id": "pizza",
       "name": "🍕 Pizza",
+      "image": "pizza",
       "dishes": [
-        {"id": "margherita", "name": "Margherita", "price": 55000},
-        {"id": "pepperoni", "name": "Pepperoni", "price": 65000}
+        {"id": "margherita", "name": "Margherita", "price": 55000,
+         "description": "Tomato, mozzarella and basil", "image": "pizza", "accent": "tomato"},
+        {"id": "pepperoni", "name": "Pepperoni", "price": 65000,
+         "description": "Spicy pepperoni and mozzarella", "image": "pizza", "accent": "hot_pepper"}
       ]
     },
     {
       "id": "drinks",
       "name": "🥤 Drinks",
+      "image": "cup",
       "dishes": [
-        {"id": "cola", "name": "Cola", "price": 8000},
-        {"id": "lemonade", "name": "Lemonade", "price": 12000}
+        {"id": "cola", "name": "Cola", "price": 8000,
+         "description": "Ice cold, 0.5 l", "image": "cup", "accent": "ice"},
+        {"id": "lemonade", "name": "Lemonade", "price": 12000,
+         "description": "Homemade with fresh lemon, 0.4 l", "image": "tropical_drink", "accent": "lemon"}
       ]
     }
   ]

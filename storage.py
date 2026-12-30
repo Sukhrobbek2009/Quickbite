@@ -135,6 +135,10 @@ def count_active(user_id):
     )
 
 
+def count_orders(user_id):
+    return value("SELECT count(*) FROM orders WHERE user_id = ? AND status != 'cancelled'", (user_id,))
+
+
 def orders_to_remind(minutes):
     """Return orders that nobody accepted for this long and that had no reminder yet."""
     return find(

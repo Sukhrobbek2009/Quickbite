@@ -7,6 +7,7 @@ empty database, so your real quickbite.db is never touched.
 import asyncio
 import itertools
 import sqlite3
+from collections import defaultdict
 from datetime import datetime
 
 import pytest
@@ -16,6 +17,7 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, Contact, Message, Update, User
 
 import bot
+import messages
 import rules
 import storage
 
@@ -100,7 +102,7 @@ def telegram(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setitem(bot.dp.workflow_data, "admin_id", ADMIN)
     monkeypatch.setitem(bot.dp.workflow_data, "owner_id", None)
-    monkeypatch.setattr(bot, "order_locks", bot.defaultdict(asyncio.Lock))
+    monkeypatch.setattr(messages, "order_locks", defaultdict(asyncio.Lock))
     monkeypatch.setattr(bot.dp.fsm, "events_isolation", bot.SimpleEventIsolation())
     storage.setup()
     return Telegram()
@@ -287,14 +289,14 @@ async def test_cancelling_tells_the_other_side(t):
 @chat
 async def test_reminder_is_sent_once(t):
     order_id = await t.order()
-    await bot.remind_kitchen(t.bot, ADMIN)
+    await messages.remind_kitchen(t.bot, ADMIN)
     assert "still waiting" not in t.screen(ADMIN)
     storage.run("UPDATE orders SET created_at = datetime('now', '-6 minutes')")
     t.bot.blocked_by = {ADMIN}
-    await bot.remind_kitchen(t.bot, ADMIN)  # not delivered, so it is tried again
+    await messages.remind_kitchen(t.bot, ADMIN)  # not delivered, so it is tried again
     t.bot.blocked_by = set()
-    await bot.remind_kitchen(t.bot, ADMIN)
-    await bot.remind_kitchen(t.bot, ADMIN)
+    await messages.remind_kitchen(t.bot, ADMIN)
+    await messages.remind_kitchen(t.bot, ADMIN)
     assert sum("still waiting" in text for text in t.texts(ADMIN)) == 1
     assert status(order_id) == "new"
 

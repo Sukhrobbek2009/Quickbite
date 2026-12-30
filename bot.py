@@ -12,27 +12,61 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import BaseStorage
 from aiogram.fsm.storage.memory import SimpleEventIsolation
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    ReplyParameters,
+)
 from dotenv import load_dotenv
 
 import rules
 import storage
 
 menu = rules.load_menu()
-carts = {}  # user ID -> cart. Kept in memory, so a restart empties it.
 order_locks = defaultdict(asyncio.Lock)  # order number -> lock, see update_customer
+
+
+class SQLiteStorage(BaseStorage):
+    """Keeps the FSM states in our database, so a restart does not stop a checkout."""
+
+    @staticmethod
+    def name(key):
+        return f"{key.bot_id}:{key.chat_id}:{key.user_id}"
+
+    async def set_state(self, key, state=None):
+        storage.save_state(self.name(key), state.state if isinstance(state, State) else state)
+
+    async def get_state(self, key):
+        return storage.get_state(self.name(key))
+
+    async def set_data(self, key, data):
+        storage.save_data(self.name(key), dict(data))
+
+    async def get_data(self, key):
+        return storage.get_data(self.name(key))
+
+    async def close(self):
+        pass
+
 
 # SimpleEventIsolation handles one tap at a time for each user,
 # so fast tapping cannot show an old quantity.
-dp = Dispatcher(events_isolation=SimpleEventIsolation())
-dp["admin_id"] = None  # main() fills this in from .env
+dp = Dispatcher(storage=SQLiteStorage(), events_isolation=SimpleEventIsolation())
+dp["admin_id"] = None  # main() fills these in from .env
+dp["owner_id"] = None
 
 
 class Checkout(StatesGroup):
     """The question the bot is waiting for. No state means normal browsing."""
     promo = State()
     address = State()
+    phone = State()
     payment = State()
     confirm = State()
 
@@ -45,8 +79,14 @@ class Feedback(StatesGroup):
 PAYMENTS = {"cash": "💵 Cash to courier", "card": "💳 Card to courier"}
 
 
-def cart_of(user_id):
-    return carts.setdefault(user_id, {})
+BACK_TO_CART = "⬅ Cart"
+
+# Editing a message makes no sound, so these steps also send a short new message.
+STATUS_NEWS = {
+    "accepted": "✅ The kitchen accepted order #{id}.",
+    "on_the_way": "🛵 Order #{id} is on the way. To pay: {total}, {payment}.",
+    "cancelled": "❌ The kitchen cancelled order #{id}. We are sorry.",
+}
 
 
 def button(text, action):
@@ -116,14 +156,30 @@ def payment_screen(address):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def order_lines(summary, address, payment):
-    return [*price_lines(summary), "", f"Address: {address}", f"Payment: {PAYMENTS[payment]}"]
+def order_lines(summary, address, payment, phone):
+    text = [*price_lines(summary), "", f"Address: {address}"]
+    if phone:  # the first saved orders have no phone
+        text.append(f"Phone: {phone}")
+    return [*text, f"Payment: {PAYMENTS[payment]}"]
 
 
-def confirm_screen(cart, data):
+def phone_question():
+    """Telegram can share a phone only through a keyboard below the text box."""
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📱 Share my phone", request_contact=True)], [KeyboardButton(text=BACK_TO_CART)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+    return "What is your phone number? The courier may need to call you.\nTap the button, or type it.", keyboard
+
+
+def confirm_screen(cart, data, phone):
     summary = rules.cart_summary(menu, cart, data.get("promo"))
-    text = ["Please check your order:", "", *order_lines(summary, data["address"], data["payment"])]
-    rows = [[button("✅ Place order", "place")], [button("⬅ Cart", "cart")]]
+    text = ["Please check your order:", "", *order_lines(summary, data["address"], data["payment"], phone)]
+    rows = [
+        [button("✅ Place order", "place")],
+        [button("📞 Change phone", "phone"), button("⬅ Cart", "cart")],
+    ]
     return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -132,7 +188,7 @@ def customer_order_screen(order, asking=False):
     text = [f"Order #{order['id']}", rules.STATUS_NAMES[order["status"]]]
     if order["status"] in rules.ROADS:
         text += ["", rules.ROADS[order["status"]]]
-    text += ["", *order_lines(order["summary"], order["address"], order["payment"])]
+    text += ["", *order_lines(order["summary"], order["address"], order["payment"], order["phone"])]
     rows = [[button("🍔 New order", "home")]]
     if rules.can_cancel(order["status"]):
         if asking:
@@ -216,7 +272,7 @@ def admin_order_screen(order, asking=False):
         rules.STATUS_NAMES[order["status"]],
         f"Customer: {order['customer']}",
         "",
-        *order_lines(order["summary"], order["address"], order["payment"]),
+        *order_lines(order["summary"], order["address"], order["payment"], order["phone"]),
     ]
     rows = []
     if asking and rules.can_cancel(order["status"]):
@@ -297,15 +353,53 @@ async def update_customer(bot, order_id, asking=False):
         return True
 
 
-async def send_safely(bot, user_id, screen):
-    """Send a message to someone who may have blocked the bot. Return True if it worked."""
+async def send_safely(bot, user_id, screen, reply_to=None):
+    """Send a message to someone who may have blocked the bot. Return True if it worked.
+
+    `reply_to` links to an earlier message, if that message still exists.
+    """
+    if user_id is None:  # ADMIN_ID is not set
+        return False
     text, keyboard = screen
+    reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
     try:
-        await bot.send_message(user_id, text, reply_markup=keyboard)
+        await bot.send_message(user_id, text, reply_markup=keyboard, reply_parameters=reply)
         return True
     except TelegramAPIError as error:
         logging.warning("Could not send a message: %s", type(error).__name__)
         return False
+
+
+async def send_news(bot, order_id):
+    """Tell the customer about the new status with a sound."""
+    order = storage.get_order(order_id)
+    if order["status"] in STATUS_NEWS:
+        text = STATUS_NEWS[order["status"]].format(
+            id=order_id, total=rules.money(order["summary"]["total"]), payment=PAYMENTS[order["payment"]]
+        )
+        await send_safely(bot, order["user_id"], (text, None), reply_to=order["message_id"])
+
+
+async def alert_kitchen(bot, admin_id, order_id, title):
+    """Send the order to the kitchen with its buttons. Return True if it worked."""
+    text, keyboard = admin_order_screen(storage.get_order(order_id))
+    return await send_safely(bot, admin_id, (f"{title}\n\n{text}", keyboard))
+
+
+async def remind_kitchen(bot, admin_id):
+    """Remind the kitchen once about every order that nobody accepted."""
+    for order in storage.orders_to_remind(rules.REMIND_AFTER_MINUTES):
+        if await alert_kitchen(bot, admin_id, order["id"], "⏰ This order is still waiting!"):
+            storage.mark_reminded(order["id"])
+
+
+async def reminder_loop(bot, admin_id):
+    while True:
+        try:
+            await remind_kitchen(bot, admin_id)
+        except Exception:  # one problem must not stop all later reminders
+            logging.exception("The kitchen reminder failed")
+        await asyncio.sleep(60)
 
 
 def cancel_order(order):
@@ -382,6 +476,8 @@ async def move_tapped(callback):
             notice = "Status saved, but the customer's message could not be updated."
         if target == "delivered":
             await send_safely(callback.bot, order["user_id"], rating_screen(order))
+        else:
+            await send_news(callback.bot, order["id"])
     elif order["status"] != target:
         notice = "This order has already changed. Here is its current status."
     await show(callback, admin_order_screen(storage.get_order(order["id"])), notice)
@@ -397,6 +493,7 @@ async def admin_cancel_tapped(callback):
     if cancel_order(order):
         if not await update_customer(callback.bot, order["id"]):
             notice = "Order cancelled, but the customer's message could not be updated."
+        await send_news(callback.bot, order["id"])
     elif order["status"] != "cancelled":
         notice = "Too late to cancel: cooking has started."
     await show(callback, admin_order_screen(storage.get_order(order["id"])), notice)
@@ -405,15 +502,15 @@ async def admin_cancel_tapped(callback):
 # The customer's order message
 
 @dp.callback_query(F.data.regexp(r"^(ask_cancel|keep|cancel):\d{1,9}$"))
-async def customer_order_tapped(callback):
+async def customer_order_tapped(callback, admin_id):
     order = order_from(callback)
     if order is None or order["user_id"] != callback.from_user.id:
         await answer(callback, "This is not your order.")
         return
     action = callback.data.split(":")[0]
     notice = None
-    if action == "cancel":
-        cancel_order(order)
+    if action == "cancel" and cancel_order(order):
+        await send_safely(callback.bot, admin_id, (f"❌ The customer cancelled order #{order['id']}. Do not cook it.", None))
     if action != "keep" and order["status"] not in ("new", "accepted", "cancelled"):
         notice = "Too late to cancel: cooking has started."
     await update_customer(callback.bot, order["id"], asking=action == "ask_cancel")
@@ -428,6 +525,15 @@ async def start(message, state: FSMContext):
     await send(message, home_screen())
 
 
+@dp.message(F.text == BACK_TO_CART)
+async def back_to_cart_typed(message, state: FSMContext):
+    """The button on the phone keyboard. It sends its text as a normal message."""
+    await state.set_state(None)
+    await message.answer("Back to your cart.", reply_markup=ReplyKeyboardRemove())
+    promo = (await state.get_data()).get("promo")
+    await send(message, cart_screen(storage.get_cart(message.from_user.id), promo))
+
+
 @dp.callback_query(F.data == "home")
 async def home_tapped(callback, state: FSMContext):
     await state.set_state(None)
@@ -438,7 +544,7 @@ async def home_tapped(callback, state: FSMContext):
 async def cart_tapped(callback, state: FSMContext):
     await state.set_state(None)
     promo = (await state.get_data()).get("promo")
-    await show(callback, cart_screen(cart_of(callback.from_user.id), promo))
+    await show(callback, cart_screen(storage.get_cart(callback.from_user.id), promo))
 
 
 @dp.callback_query(F.data.startswith("category:"))
@@ -448,7 +554,7 @@ async def category_tapped(callback, state: FSMContext):
         await answer(callback, "The menu has changed. Send /start.")
         return
     await state.set_state(None)
-    await show(callback, category_screen(category, cart_of(callback.from_user.id)))
+    await show(callback, category_screen(category, storage.get_cart(callback.from_user.id)))
 
 
 @dp.callback_query(F.data.startswith("plus:") | F.data.startswith("minus:"))
@@ -460,8 +566,10 @@ async def quantity_tapped(callback, state: FSMContext):
         return
     # Changing the cart ends the checkout, so a confirmed total is never out of date.
     await state.set_state(None)
-    cart = cart_of(callback.from_user.id)
+    cart = storage.get_cart(callback.from_user.id)
     changed = rules.change_quantity(cart, dish_id, 1 if action == "plus" else -1)
+    if changed:
+        storage.save_cart(callback.from_user.id, cart)
     if not changed and action == "plus":
         await answer(callback, f"You can order at most {rules.MAX_PER_DISH} of one dish.", alert=True)
         return
@@ -500,10 +608,11 @@ async def again_tapped(callback, state: FSMContext):
         return
     await state.set_state(None)
     # The cart is replaced, not added to, so a double tap cannot double the order.
-    if callback.data.startswith("again:") and cart_of(user_id) and cart_of(user_id) != cart:
+    old_cart = storage.get_cart(user_id)
+    if callback.data.startswith("again:") and old_cart and old_cart != cart:
         await show(callback, replace_cart_screen(order["id"]))
         return
-    carts[user_id] = cart
+    storage.save_cart(user_id, cart)
     text, keyboard = cart_screen(cart, (await state.get_data()).get("promo"))
     if missing:
         text = f"No longer on the menu: {', '.join(missing)}\n\n{text}"
@@ -513,15 +622,18 @@ async def again_tapped(callback, state: FSMContext):
 # Stars after delivery
 
 @dp.callback_query(F.data.regexp(r"^(rate:\d{1,9}:[1-5]|(why|skip):\d{1,9})$"))
-async def rating_tapped(callback, state: FSMContext):
+async def rating_tapped(callback, state: FSMContext, admin_id, owner_id):
     order = order_from(callback)
     if order is None or order["user_id"] != callback.from_user.id:
         await answer(callback, "This is not your order.")
         return
     action = callback.data.split(":")[0]
     if action == "rate":
-        storage.save_rating(order["id"], int(callback.data.split(":")[2]))
+        is_first = storage.save_rating(order["id"], int(callback.data.split(":")[2]))
         order = storage.get_order(order["id"])
+        if is_first:
+            text = f"Order #{order['id']}: {'⭐' * order['rating']}\nCustomer: {order['customer']}"
+            await send_safely(callback.bot, owner_id or admin_id, (text, None))
     if not rules.needs_comment(order):
         await show(callback, rating_screen(order))
     elif action == "skip":
@@ -535,7 +647,7 @@ async def rating_tapped(callback, state: FSMContext):
 
 
 @dp.message(Feedback.comment, F.text, ~F.text.startswith("/"))
-async def comment_typed(message, state: FSMContext, admin_id):
+async def comment_typed(message, state: FSMContext, admin_id, owner_id):
     comment = message.text.strip()
     if len(comment) > rules.MAX_COMMENT:
         await message.answer(f"Please make it shorter, up to {rules.MAX_COMMENT} characters.")
@@ -551,9 +663,9 @@ async def comment_typed(message, state: FSMContext, admin_id):
             "What went wrong:",
             comment,
             "",
-            *order_lines(order["summary"], order["address"], order["payment"]),
+            *order_lines(order["summary"], order["address"], order["payment"], order["phone"]),
         ])
-        if admin_id is None or not await send_safely(message.bot, admin_id, (text, None)):
+        if not await send_safely(message.bot, owner_id or admin_id, (text, None)):
             logging.warning("The answer about order #%s is saved, but the owner did not get it.", order_id)
     await message.answer("Thank you. We have saved your answer and will use it to do better.")
 
@@ -572,20 +684,28 @@ async def promo_typed(message, state: FSMContext):
     if promo is None:
         await send(message, question_screen("This promo code is not valid. Try again, or go back to the cart."))
         return
+    if storage.promo_used(message.from_user.id, promo):
+        await send(message, question_screen("You have already used this promo code. Try another one, or go back to the cart."))
+        return
     await state.update_data(promo=promo)
     await state.set_state(None)
-    await send(message, cart_screen(cart_of(message.from_user.id), promo))
+    await send(message, cart_screen(storage.get_cart(message.from_user.id), promo))
 
 
 # Checkout: address, then payment, then a final check
 
 @dp.callback_query(F.data == "checkout")
 async def checkout_tapped(callback, state: FSMContext):
-    cart = cart_of(callback.from_user.id)
+    cart = storage.get_cart(callback.from_user.id)
     if rules.cart_summary(menu, cart)["missing"]:  # an old button, the cart is smaller now
         await state.set_state(None)
         promo = (await state.get_data()).get("promo")
         await show(callback, cart_screen(cart, promo))
+        return
+    if storage.count_active(callback.from_user.id) >= rules.MAX_ACTIVE_ORDERS:
+        await answer(
+            callback, f"You already have {rules.MAX_ACTIVE_ORDERS} active orders. Please wait for one to arrive.", alert=True
+        )
         return
     await state.set_state(Checkout.address)
     await show(callback, question_screen(
@@ -601,9 +721,36 @@ async def address_typed(message, state: FSMContext):
             "I need a street and a house number, up to 200 characters.\nExample: Amir Temur street 12, apt 5"
         ))
         return
-    sent = await send(message, payment_screen(address))
-    await state.update_data(address=address, checkout_message=sent.message_id)
+    await state.update_data(address=address)
+    if storage.get_phone(message.from_user.id):
+        await ask_payment(message, state)
+    else:
+        await state.set_state(Checkout.phone)
+        await send(message, phone_question())
+
+
+async def ask_payment(message, state):
+    sent = await send(message, payment_screen((await state.get_data())["address"]))
+    await state.update_data(checkout_message=sent.message_id)
     await state.set_state(Checkout.payment)
+
+
+@dp.message(Checkout.phone, F.contact | (F.text & ~F.text.startswith("/")))
+async def phone_given(message, state: FSMContext):
+    if message.contact:
+        if message.contact.user_id != message.from_user.id:
+            await message.answer("This is another person's contact. Please share or type your own number.")
+            return
+        # Telegram sometimes leaves out the + of a shared number.
+        phone = rules.clean_phone("+" + message.contact.phone_number.lstrip("+"))
+    else:
+        phone = rules.clean_phone(message.text)
+    if phone is None:
+        await message.answer("This is not a phone number. Example: +998 90 123 45 67")
+        return
+    storage.save_phone(message.from_user.id, phone)
+    await message.answer(f"Saved: {phone}", reply_markup=ReplyKeyboardRemove())
+    await ask_payment(message, state)
 
 
 async def is_current(callback, state: FSMContext):
@@ -617,27 +764,56 @@ async def is_current(callback, state: FSMContext):
     StateFilter(Checkout.payment, Checkout.confirm), F.data.in_({"pay:cash", "pay:card"}), is_current
 )
 async def payment_tapped(callback, state: FSMContext):
-    data = await state.update_data(payment=callback.data.partition(":")[2])
+    await state.update_data(payment=callback.data.partition(":")[2])
+    await show_confirm(callback, state)
+
+
+async def show_confirm(callback, state, notice=None):
+    """Show the final check and remember its total, see place_tapped."""
+    user_id = callback.from_user.id
+    cart = storage.get_cart(user_id)
+    data = await state.get_data()
+    total = rules.cart_summary(menu, cart, data.get("promo"))["total"]
+    await state.update_data(total=total)
     await state.set_state(Checkout.confirm)
-    message_id = await show(callback, confirm_screen(cart_of(callback.from_user.id), data))
+    message_id = await show(callback, confirm_screen(cart, data, storage.get_phone(user_id)), notice)
     await state.update_data(checkout_message=message_id)
 
 
+@dp.callback_query(Checkout.confirm, F.data == "phone", is_current)
+async def change_phone_tapped(callback, state: FSMContext):
+    await state.set_state(Checkout.phone)
+    await send(callback.message, phone_question())
+    await answer(callback)
+
+
 @dp.callback_query(Checkout.confirm, F.data == "place", is_current)
-async def place_tapped(callback, state: FSMContext):
+async def place_tapped(callback, state: FSMContext, admin_id):
     user = callback.from_user
     data = await state.get_data()
-    summary = rules.cart_summary(menu, cart_of(user.id), data.get("promo"))
+    promo = data.get("promo")
+    cart = storage.get_cart(user.id)
+    summary = rules.cart_summary(menu, cart, promo)
+    # The bot may have restarted with a new menu.json since the customer saw the total.
+    if summary["missing"]:
+        await state.set_state(None)
+        await show(callback, cart_screen(cart, promo), "The menu has changed. Please check your cart.")
+        return
+    if summary["total"] != data["total"]:
+        await show_confirm(callback, state, "The prices have changed. Please check the new total.")
+        return
     customer = f"{user.full_name} (@{user.username})" if user.username else user.full_name
     order_id = storage.add_order(
-        user.id, customer, callback.message.message_id, summary, data["address"], data["payment"]
+        user.id, customer, callback.message.message_id, summary, data["address"], data["payment"],
+        storage.get_phone(user.id), promo if summary["discount"] else None,
     )
-    # Empty the cart and leave the checkout now, so a second tap cannot order again.
-    carts.pop(user.id, None)
+    # The cart is empty now. Leave the checkout too, so a second tap cannot order again.
     await state.clear()
     print(f"New order #{order_id}. Open /admin in Telegram to see it.", flush=True)
     await update_customer(callback.bot, order_id)
     await answer(callback)
+    if not await alert_kitchen(callback.bot, admin_id, order_id, "🔔 New order!"):
+        logging.warning("The kitchen did not get a message about order #%s. It is in /admin.", order_id)
 
 
 # Everything else
@@ -654,6 +830,7 @@ async def old_button_tapped(callback):
 
 @dp.message(Checkout.promo)
 @dp.message(Checkout.address)
+@dp.message(Checkout.phone)
 @dp.message(Feedback.comment)
 async def not_text(message):
     await message.answer("Please type your answer as text, or send /start to go back to the menu.")
@@ -661,7 +838,8 @@ async def not_text(message):
 
 @dp.message()
 async def other_message(message):
-    await message.answer("Please use the buttons, or send /start for the menu.")
+    # This also removes the phone keyboard if it is still open.
+    await message.answer("Please use the buttons, or send /start for the menu.", reply_markup=ReplyKeyboardRemove())
 
 
 async def main():
@@ -675,8 +853,16 @@ async def main():
         dp["admin_id"] = int(admin_id)
     else:
         logging.warning("ADMIN_ID in .env is missing or not a number, so nobody can use /admin or get complaints.")
+    owner_id = os.getenv("OWNER_ID", "").strip()
+    if owner_id.isdecimal():
+        dp["owner_id"] = int(owner_id)
     storage.setup()
-    await dp.start_polling(Bot(token))
+    bot = Bot(token)
+    reminders = asyncio.create_task(reminder_loop(bot, dp["admin_id"]))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        reminders.cancel()
 
 
 if __name__ == "__main__":

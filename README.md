@@ -7,11 +7,15 @@ courier in cash or by card. Nothing is paid in the bot.
 
 - Menu with 3 categories, plus and minus buttons, and a cart
 - Minimum order 40 000 so'm; delivery 12 000 so'm, free from 150 000 so'm
-- Promo code `BITE15`: 15% off the food, at most 30 000 so'm
-- Checkout: address with a house number, then cash or card to the courier
-- Live order status on an emoji road; cancelling is possible until cooking starts
+- Promo code `BITE15`: 15% off the food, at most 30 000 so'm, once per customer
+- Checkout: address with a house number, phone (asked once), then cash or card
+  to the courier; at most 2 active orders per customer
+- Live order status on an emoji road, with a new message for the important steps
+- Cancelling is possible until cooking starts, and the other side is told
 - Last 5 orders, "same again", and 1 to 5 stars after delivery
-- Kitchen screen for the admin, who also receives complaints after 1 to 3 stars
+- Kitchen screen for the admin, a message for every new order, and one reminder
+  if nobody accepts it within 5 minutes
+- Ratings and complaints go to the owner
 
 ## Set up (once)
 
@@ -45,6 +49,9 @@ running. Press Ctrl+C to stop it. Run only one copy at a time.
 2. Put the number in `.env`, for example `ADMIN_ID=123456789`, and save.
 3. Stop the bot with Ctrl+C and run it again.
 
+To send ratings and complaints to someone else, also set `OWNER_ID`. That person
+must send `/start` to the bot once.
+
 ## Commands
 
 | Command | Who | What it does |
@@ -60,7 +67,8 @@ running. Press Ctrl+C to stop it. Run only one copy at a time.
 .venv/bin/python -m pytest
 ```
 
-The tests check `rules.py` and `menu.json`. They need no token and no internet.
+The tests check the rules and simulate chats with the bot. They need no token and
+no internet, and they never touch `quickbite.db`.
 
 ## Files
 
@@ -68,17 +76,17 @@ The tests check `rules.py` and `menu.json`. They need no token and no internet.
 |---|---|
 | `bot.py` | Messages, buttons and checkout steps |
 | `rules.py` | Limits, prices, promo code, address and status rules, without Telegram code |
-| `storage.py` | Saves orders in `quickbite.db` |
+| `storage.py` | Saves orders, carts, phones and checkout steps in `quickbite.db` |
 | `menu.json` | Categories, dishes and prices in so'm |
 | `test_rules.py` | Tests for the rules |
-| `old/` | The first version, not used any more |
+| `test_bot.py` | Simulated chats with the bot |
 
 Restart the bot after changing `menu.json`, `rules.py` or `.env`.
 
 ## Good to know
 
-- Orders are kept after a restart. Carts and unfinished checkouts are not.
-- `quickbite.db` holds customer names and addresses. Git ignores it.
+- Orders, carts and unfinished checkouts are kept after a restart.
+- `quickbite.db` holds customer names, phones and addresses. Git ignores it.
 
 ## If something goes wrong
 

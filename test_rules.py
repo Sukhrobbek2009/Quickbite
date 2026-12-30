@@ -177,6 +177,19 @@ def test_address_is_tidied():
     assert rules.clean_address("  Navoiy \n  12 ") == "Navoiy 12"
 
 
+# --- Phone ---
+
+@pytest.mark.parametrize("text, phone", [
+    ("+998 90 123 45 67", "+998901234567"),
+    ("998901234567", "+998901234567"),
+    ("(90) 123-45-67", "+998901234567"),
+    ("+7 916 123 45 67", "+79161234567"),
+    ("12345", None), ("+998 90 123", None), ("Navoiy 12", None), ("", None), ("+" + "1" * 16, None),
+])
+def test_clean_phone(text, phone):
+    assert rules.clean_phone(text) == phone
+
+
 # --- Order status ---
 
 def test_status_steps():

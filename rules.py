@@ -11,6 +11,8 @@ from pathlib import Path
 
 MAX_PER_DISH = 20
 MIN_ORDER = 40_000
+MAX_ACTIVE_ORDERS = 2  # unfinished orders one customer can have
+REMIND_AFTER_MINUTES = 5  # remind the kitchen about an order nobody accepted
 MAX_COMMENT = 1000  # characters in "what went wrong"
 DELIVERY_FEE = 12_000
 FREE_DELIVERY_FROM = 150_000
@@ -105,6 +107,21 @@ def clean_address(text):
     has_number = re.search(r"(?<!\w)[1-9]\d{0,3}[^\W\d_]?(?!\w)", NOT_A_HOUSE.sub(" ", address))
     if has_name and has_number and len(address) <= 200:
         return address
+    return None
+
+
+def clean_phone(text):
+    """Return the number as +998901234567, or None if it is not a phone number.
+
+    Uzbek numbers may be written without +998. Other countries need the +.
+    """
+    number = re.sub(r"[\s().-]", "", text)
+    if re.fullmatch(r"[0-9]{9}", number):
+        return "+998" + number
+    if re.fullmatch(r"998[0-9]{9}", number):
+        return "+" + number
+    if re.fullmatch(r"\+998[0-9]{9}|\+(?!998)[1-9][0-9]{8,14}", number):
+        return number
     return None
 
 

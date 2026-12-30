@@ -1,4 +1,4 @@
-"""Saves orders in one SQLite file, quickbite.db, so they survive a restart."""
+"""Saves orders, carts, phones and checkout steps in one SQLite file, quickbite.db."""
 
 import json
 import sqlite3
@@ -42,23 +42,109 @@ def find(sql, values=()):
 
 
 def setup():
-    """Create the table, and add columns that an older version did not have."""
+    """Create the tables, and add columns that an older version did not have."""
     run(TABLE)
+    run("CREATE TABLE IF NOT EXISTS carts (user_id INTEGER PRIMARY KEY, dishes TEXT NOT NULL)")
+    run("CREATE TABLE IF NOT EXISTS phones (user_id INTEGER PRIMARY KEY, phone TEXT NOT NULL)")
+    run("CREATE TABLE IF NOT EXISTS steps (chat TEXT PRIMARY KEY, state TEXT, data TEXT NOT NULL DEFAULT '{}')")
+    new_columns = {
+        "rating": "INTEGER",  # 1 to 5 stars
+        "comment": "TEXT",  # what went wrong
+        "phone": "TEXT",
+        "promo": "TEXT",
+        "reminded": "INTEGER NOT NULL DEFAULT 0",  # 1 = the kitchen got a reminder
+    }
     with closing(sqlite3.connect(DB_PATH)) as db, db:
         columns = [row[1] for row in db.execute("PRAGMA table_info(orders)")]
-        if "rating" not in columns:
-            db.execute("ALTER TABLE orders ADD COLUMN rating INTEGER")  # 1 to 5 stars
-        if "comment" not in columns:
-            db.execute("ALTER TABLE orders ADD COLUMN comment TEXT")  # what went wrong
+        for name, kind in new_columns.items():
+            if name not in columns:
+                db.execute(f"ALTER TABLE orders ADD COLUMN {name} {kind}")
 
 
-def add_order(user_id, customer, message_id, summary, address, payment):
-    """Save a new order and return its number."""
-    return run(
-        "INSERT INTO orders (user_id, customer, message_id, summary, address, payment)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (user_id, customer, message_id, json.dumps(summary), address, payment),
-    ).lastrowid
+# --- Carts, phones and checkout steps ---
+
+def value(sql, values=()):
+    """Return the first column of the first row, or None."""
+    with closing(sqlite3.connect(DB_PATH)) as db:
+        row = db.execute(sql, values).fetchone()
+    return row[0] if row else None
+
+
+def get_cart(user_id):
+    return json.loads(value("SELECT dishes FROM carts WHERE user_id = ?", (user_id,)) or "{}")
+
+
+def save_cart(user_id, cart):
+    run("INSERT OR REPLACE INTO carts (user_id, dishes) VALUES (?, ?)", (user_id, json.dumps(cart)))
+
+
+def get_phone(user_id):
+    return value("SELECT phone FROM phones WHERE user_id = ?", (user_id,))
+
+
+def save_phone(user_id, phone):
+    run("INSERT OR REPLACE INTO phones (user_id, phone) VALUES (?, ?)", (user_id, phone))
+
+
+def get_state(chat):
+    return value("SELECT state FROM steps WHERE chat = ?", (chat,))
+
+
+def save_state(chat, state):
+    run("INSERT INTO steps (chat, state) VALUES (?, ?) ON CONFLICT (chat) DO UPDATE SET state = excluded.state", (chat, state))
+
+
+def get_data(chat):
+    return json.loads(value("SELECT data FROM steps WHERE chat = ?", (chat,)) or "{}")
+
+
+def save_data(chat, data):
+    run(
+        "INSERT INTO steps (chat, data) VALUES (?, ?) ON CONFLICT (chat) DO UPDATE SET data = excluded.data",
+        (chat, json.dumps(data)),
+    )
+
+
+# --- Orders ---
+
+def add_order(user_id, customer, message_id, summary, address, payment, phone=None, promo=None):
+    """Save a new order, empty the customer's cart and return the order number.
+
+    Both happen together, so a crash cannot leave a full cart that is ordered twice.
+    """
+    with closing(sqlite3.connect(DB_PATH)) as db, db:
+        order_id = db.execute(
+            "INSERT INTO orders (user_id, customer, message_id, summary, address, payment, phone, promo)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, customer, message_id, json.dumps(summary), address, payment, phone, promo),
+        ).lastrowid
+        db.execute("DELETE FROM carts WHERE user_id = ?", (user_id,))
+    return order_id
+
+
+def promo_used(user_id, promo):
+    """True if the customer has an order with this code that was not cancelled."""
+    return value(
+        "SELECT 1 FROM orders WHERE user_id = ? AND promo = ? AND status != 'cancelled'", (user_id, promo)
+    ) is not None
+
+
+def count_active(user_id):
+    return value(
+        "SELECT count(*) FROM orders WHERE user_id = ? AND status NOT IN ('delivered', 'cancelled')", (user_id,)
+    )
+
+
+def orders_to_remind(minutes):
+    """Return orders that nobody accepted for this long and that had no reminder yet."""
+    return find(
+        "SELECT * FROM orders WHERE status = 'new' AND reminded = 0 AND created_at <= datetime('now', ?)",
+        (f"-{minutes} minutes",),
+    )
+
+
+def mark_reminded(order_id):
+    run("UPDATE orders SET reminded = 1 WHERE id = ?", (order_id,))
 
 
 def get_order(order_id):
@@ -83,11 +169,11 @@ def last_orders(user_id, count=5):
 
 
 def save_rating(order_id, stars):
-    """Save the stars of a delivered order. Only the first rating counts."""
-    run(
+    """Save the stars of a delivered order. Return False if it already had a rating."""
+    return run(
         "UPDATE orders SET rating = ? WHERE id = ? AND rating IS NULL AND status = 'delivered'",
         (stars, order_id),
-    )
+    ).rowcount == 1
 
 
 def save_comment(order_id, comment):

@@ -1,0 +1,13 @@
+# Secrets: your token must never go to GitHub
+.env
+
+# Customer data: names, addresses and orders
+*.db
+*.db-journal
+
+# Files created on your computer
+tools/
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
